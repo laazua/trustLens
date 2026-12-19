@@ -1,0 +1,28 @@
+# 示例配置（仅示例值，不得用于生产凭据）
+[listen]
+addr = "127.0.0.1:1080"
+allow_non_loopback = false
+
+[auth]
+[[auth.users]]
+username = "demo-user"
+password = "demo-password-change-me"
+
+[upstream]
+socks5_addr = "127.0.0.1:9000"
+
+[dns]
+listen_addr = "127.0.0.1:1053"
+upstream = "1.1.1.1:53"
+
+[policy]
+allow_targets = ["example.com:443", "*.example.com:443"]
+
+[limits]
+max_connections = 1024
+handshake_timeout_ms = 5000
+idle_timeout_ms = 300000
+connect_timeout_ms = 10000
+dns_timeout_ms = 3000
+dns_cache_ttl_secs = 60
+dns_cache_max_entries = 1024

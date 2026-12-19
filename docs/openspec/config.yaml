@@ -1,0 +1,38 @@
+schema: spec-driven
+
+context: |
+  Project: trustLens — a Rust-based network privacy protection gateway (design stage, no runtime code yet).
+  Language/runtime baseline: Rust stable + Tokio; config TOML; logging tracing; errors thiserror/anyhow by boundary.
+  Core promises are limited: reduce linkage risk; do NOT claim absolute anonymity/untraceability.
+  Non-negotiable constraints:
+  - Fail Closed for traffic required to use tunnel/protected path (no silent direct fallback).
+  - No open proxy; all forwarding requires explicit authorization/policy decision.
+  - Internal identity (user/email/tenant internal IDs) must never be forwarded to target sites.
+  - DNS/IPv4/IPv6 must follow consistent protection policy; no silent resolver fallback.
+  - Default no TLS MITM decryption; keep end-to-end TLS validation.
+  - Data minimization by default: no passwords/tokens/cookies/request bodies/full URLs/full browsing history in logs.
+  - Session/subject isolation for session state, DNS cache, connection pools, policy context, temp credentials.
+  - System network changes (TUN/routes/firewall/DNS system config) require explicit authorization, verification, rollback, isolated-env tests.
+  - OpenSpec files live only under docs/openspec/; docs/openspec/specs are source of truth for approved behavior.
+
+rules:
+  proposal:
+    - State goal, non-goals, security/privacy impact, and residual risks explicitly.
+    - Include fail-closed behavior and data-handling/lifecycle impact for network or identity changes.
+    - Call out any system-privilege or host-network change as requiring explicit confirmation.
+  spec:
+    - Use testable normative language (MUST/MUST NOT/SHOULD) with observable outcomes.
+    - Define normal, error, and failure/timeout behavior; no ambiguous "securely" wording.
+    - Include subject/session isolation and DNS/IPv4/IPv6 expectations when relevant.
+  tasks:
+    - Break into small verifiable tasks with file/module targets and test requirements.
+    - Include negative tests for leak/fail-open/bypass cases for security-sensitive work.
+
+operations:
+  apply:
+    guidance:
+      - Read AGENTS.md and relevant docs before coding; implement only approved change scope.
+      - Do not claim tests/checks passed unless actually executed; report exact commands.
+  archive:
+    guidance:
+      - Sync main specs before archive; record known risks and unverified items.
