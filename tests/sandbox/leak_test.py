@@ -82,7 +82,7 @@ def start_mock_dns(host, port, ip_answer="127.0.0.1"):
     t = threading.Thread(target=loop, daemon=True); t.start()
     return srv, stop
 
-def start_mock_socks5_upstream(host, port, target_host, target_port, counter):
+def start_mock_socks5_upstream(host, port, target_host, target_port, counter, seen_atyps=None):
     srv = socket.socket(); srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((host, port)); srv.listen(50); srv.settimeout(1)
     stop = threading.Event()
@@ -91,6 +91,8 @@ def start_mock_socks5_upstream(host, port, target_host, target_port, counter):
             c.recv(3); c.sendall(b"\x05\x00")
             head = recvn(c,4)
             atyp = head[3]
+            if seen_atyps is not None:
+                seen_atyps.append(atyp)
             if atyp == 1: recvn(c,6)
             elif atyp == 3:
                 ln = recvn(c,1)[0]; recvn(c,ln+2)
@@ -182,7 +184,8 @@ def main():
     # mock services
     target_counter = Counter(); target_srv, target_stop = start_mock_target("127.0.0.1", 18080, target_counter)
     dns_srv, dns_stop = start_mock_dns("127.0.0.1", 19053, "127.0.0.1")
-    up_counter = Counter(); up_srv, up_stop = start_mock_socks5_upstream("127.0.0.1", 19000, "127.0.0.1", 18080, up_counter)
+    seen_atyps = []
+    up_counter = Counter(); up_srv, up_stop = start_mock_socks5_upstream("127.0.0.1", 19000, "127.0.0.1", 18080, up_counter, seen_atyps)
 
     # trustlens config
     cfg = f"""
@@ -222,7 +225,9 @@ idle_timeout_ms = 3000
         time.sleep(0.2)
         if up_counter.get() < 1: fail("upstream counter not incremented")
         if target_counter.get() < 1: fail("target counter not incremented")
-        ok("allowed target reached via controlled upstream")
+        if not seen_atyps or seen_atyps[-1] != 0x01:
+            fail(f"R1 violated: upstream saw atyp={seen_atyps[-1] if seen_atyps else None}, expected 0x01 (IPv4, no domain re-resolve)")
+        ok("allowed target reached via controlled upstream (R1: upstream got IP, no domain)")
 
         # 负向：DNS 不可用时阻断，target 不增加（使用未缓存域名）
         dns_stop.set(); dns_srv.close(); time.sleep(0.1)

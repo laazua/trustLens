@@ -325,6 +325,97 @@ mod tests {
             .expect("resp");
         assert_eq!(&resp[0..2], &q[0..2]);
     }
+
+    fn sample_response_with_a(id: u16, name: &str, ip: [u8; 4]) -> Vec<u8> {
+        let mut r = sample_query_with_name(id, name);
+        // flags: QR + RD + RA, rcode 0
+        r[2] = 0x81;
+        r[3] = 0x80;
+        // ancount = 1
+        r[6] = 0x00;
+        r[7] = 0x01;
+        // answer: name pointer to 0x0c
+        r.extend_from_slice(&[0xC0, 0x0C]);
+        r.extend_from_slice(&1u16.to_be_bytes()); // type A
+        r.extend_from_slice(&1u16.to_be_bytes()); // class IN
+        r.extend_from_slice(&60u32.to_be_bytes()); // ttl
+        r.extend_from_slice(&4u16.to_be_bytes()); // rdlen
+        r.extend_from_slice(&ip);
+        r
+    }
+
+    #[test]
+    fn extract_first_a_success() {
+        let resp = sample_response_with_a(0x1234, "example.com", [93, 184, 216, 34]);
+        let ip = extract_first_a(&resp).expect("ip");
+        assert_eq!(ip, std::net::Ipv4Addr::new(93, 184, 216, 34));
+    }
+
+    #[test]
+    fn extract_first_a_no_answer() {
+        let mut resp = sample_query_with_name(0x1234, "example.com");
+        resp[2] = 0x81;
+        resp[3] = 0x80; // NOERROR but no answers
+        let err = extract_first_a(&resp).err();
+        assert!(matches!(err, Some(DnsError::Invalid(_))));
+    }
+
+    #[test]
+    fn extract_first_a_malformed() {
+        let err = extract_first_a(&[1, 2, 3]).err();
+        assert!(matches!(err, Some(DnsError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn listener_does_not_reuse_proxy_subject_cache() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let up_addr = upstream.local_addr().expect("addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            loop {
+                let (n, peer) = match upstream.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut resp = buf[..n].to_vec();
+                resp[2] |= 0x80;
+                let _ = upstream.send_to(&resp, peer).await;
+            }
+        });
+        let fwd = Arc::new(DnsForwarder::new(up_addr, Duration::from_secs(1)));
+        let cache = Arc::new(DnsCache::new(Duration::from_secs(60), 100));
+        let a = SubjectId::new("alice").expect("s");
+        let q = sample_query_with_name(0x9999, "example.com");
+        let (qname, qtype) = extract_question(&q).expect("q");
+        cache.insert(
+            DnsCacheKey {
+                subject: a,
+                qname,
+                qtype,
+            },
+            vec![9, 9, 9],
+        );
+        let listener = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let laddr = listener.local_addr().expect("addr");
+        drop(listener);
+        let f2 = fwd.clone();
+        let c2 = cache.clone();
+        tokio::spawn(async move {
+            let _ = f2.serve_udp(laddr, c2).await;
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.expect("c");
+        client.send_to(&q, laddr).await.expect("send");
+        let mut buf = [0_u8; 512];
+        let _ = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf))
+            .await
+            .expect("t")
+            .expect("r");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
 }
 
 use crate::core::SubjectId;
@@ -423,6 +514,71 @@ pub fn extract_question(query: &[u8]) -> Option<(String, u16)> {
     }
     let qtype = u16::from_be_bytes([*query.get(pos)?, *query.get(pos + 1)?]);
     Some((labels.join("."), qtype))
+}
+
+/// 从 DNS 响应中提取首个 A 记录地址；无可用地址返回错误。
+pub fn extract_first_a(response: &[u8]) -> Result<std::net::Ipv4Addr, DnsError> {
+    if response.len() < 12 {
+        return Err(DnsError::Invalid("响应过短".to_string()));
+    }
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        return Err(DnsError::Invalid(format!("dns rcode={rcode}")));
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_name(response, pos)?;
+        pos = pos
+            .checked_add(4)
+            .ok_or_else(|| DnsError::Invalid("q overflow".to_string()))?;
+    }
+    for _ in 0..ancount {
+        pos = skip_name(response, pos)?;
+        if pos + 10 > response.len() {
+            return Err(DnsError::Invalid("rr overrun".to_string()));
+        }
+        let rtype = u16::from_be_bytes([response[pos], response[pos + 1]]);
+        let rdlen = u16::from_be_bytes([response[pos + 8], response[pos + 9]]) as usize;
+        let rdata_pos = pos + 10;
+        if rdata_pos + rdlen > response.len() {
+            return Err(DnsError::Invalid("rdata overrun".to_string()));
+        }
+        if rtype == 1 && rdlen == 4 {
+            let b: [u8; 4] = response[rdata_pos..rdata_pos + 4]
+                .try_into()
+                .map_err(|_| DnsError::Invalid("a record".to_string()))?;
+            return Ok(std::net::Ipv4Addr::from(b));
+        }
+        pos = rdata_pos + rdlen;
+    }
+    Err(DnsError::Invalid("no A record".to_string()))
+}
+
+fn skip_name(msg: &[u8], mut pos: usize) -> Result<usize, DnsError> {
+    let mut jumps = 0;
+    loop {
+        let len =
+            *msg.get(pos)
+                .ok_or_else(|| DnsError::Invalid("name overrun".to_string()))? as usize;
+        if len == 0 {
+            return Ok(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            // compression pointer
+            if pos + 1 >= msg.len() {
+                return Err(DnsError::Invalid("ptr overrun".to_string()));
+            }
+            return Ok(pos + 2);
+        }
+        pos += 1 + len;
+        jumps += 1;
+        if jumps > 64 {
+            return Err(DnsError::Invalid("name too long".to_string()));
+        }
+    }
 }
 
 pub fn build_a_query(id: u16, name: &str) -> Vec<u8> {
