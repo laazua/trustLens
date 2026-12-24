@@ -28,6 +28,7 @@ pub async fn run(args: Vec<String>) -> i32 {
     };
 
     init_logging();
+    tracing::warn!("边界告警: 仅保护显式配置代理的流量；未接管系统路由/防火墙/DNS");
     tracing::info!("trustlens 启动中");
 
     match serve(config).await {
@@ -97,10 +98,20 @@ pub async fn serve(config: Config) -> Result<(), ServeError> {
     let sem = Arc::new(Semaphore::new(config.limits.max_connections));
     let handshake_timeout = Duration::from_millis(config.limits.handshake_timeout_ms);
 
+    let mut dns_task = dns_task;
+    let mut dns_tcp_task = dns_tcp_task;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 tracing::info!("收到关闭信号，停止接收新连接");
+                break;
+            }
+            r = &mut dns_task => {
+                tracing::error!(result = ?r, "DNS UDP 服务异常退出，进入阻断并停止服务");
+                break;
+            }
+            r = &mut dns_tcp_task => {
+                tracing::error!(result = ?r, "DNS TCP 服务异常退出，进入阻断并停止服务");
                 break;
             }
             accept = proxy_listener.accept() => {
@@ -207,17 +218,38 @@ pub async fn handle_client(
         return HandleOutcome::Denied(reason);
     }
 
-    // DNS 失败阻断：域名目标先经受控解析（不回退）
-    if let crate::core::TargetAddr::Domain { host, .. } = &target {
-        let query = crate::dns::build_a_query(0x1234, host);
-        if let Err(e) =
-            crate::dns::resolve_with_cache(dns_forwarder, dns_cache, &subject, &query).await
-        {
-            tracing::warn!(subject = %sess.subject_id, session = %sess.session_id, error = %redact(&e.to_string()), "DNS 解析失败，阻断连接");
-            let _ = proxy::write_failure(&mut client).await;
-            return HandleOutcome::Denied(DecisionReason::DnsFailure);
+    // R1: 域名目标先经受控解析；成功后使用解析 IP 建立上游连接（上游不再二次解析域名）
+    let connect_target = match &target {
+        crate::core::TargetAddr::Domain { host, port } => {
+            let query = crate::dns::build_a_query(0x1234, host);
+            match crate::dns::resolve_with_cache(dns_forwarder, dns_cache, &subject, &query).await {
+                Ok(resp) => match crate::dns::extract_first_a(&resp) {
+                    Ok(ip) => match crate::core::TargetAddr::ip(std::net::SocketAddr::new(
+                        ip.into(),
+                        *port,
+                    )) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            tracing::warn!(subject = %sess.subject_id, session = %sess.session_id, error = %redact(&e.to_string()), "解析地址无效，阻断");
+                            let _ = proxy::write_failure(&mut client).await;
+                            return HandleOutcome::Denied(DecisionReason::DnsFailure);
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(subject = %sess.subject_id, session = %sess.session_id, error = %redact(&e.to_string()), "DNS 无可用地址，阻断连接");
+                        let _ = proxy::write_failure(&mut client).await;
+                        return HandleOutcome::Denied(DecisionReason::DnsFailure);
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(subject = %sess.subject_id, session = %sess.session_id, error = %redact(&e.to_string()), "DNS 解析失败，阻断连接");
+                    let _ = proxy::write_failure(&mut client).await;
+                    return HandleOutcome::Denied(DecisionReason::DnsFailure);
+                }
+            }
         }
-    }
+        ip => ip.clone(),
+    };
 
     let decision = policy.evaluate_target(&target);
     match decision {
@@ -228,7 +260,7 @@ pub async fn handle_client(
                 upstream_addr: upstream.addr(),
             };
             let lease = pool.acquire(key);
-            match upstream.connect(&target).await {
+            match upstream.connect(&connect_target).await {
                 Ok(mut up) => {
                     if let Err(e) = proxy::write_success(&mut client).await {
                         tracing::warn!(error = %redact(&e.to_string()), "写入成功响应失败");
@@ -314,7 +346,36 @@ mod tests {
                     Err(_) => break,
                 };
                 let mut resp = buf[..n].to_vec();
-                resp[2] |= 0x80;
+                resp[2] = 0x81;
+                resp[3] = 0x80; // QR RD RA NOERROR
+                resp[6] = 0x00;
+                resp[7] = 0x01; // ancount=1
+                                // answer: pointer to name at 0x0c, type A, class IN, ttl 60, rdlen 4, 127.0.0.1
+                resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01]);
+                resp.extend_from_slice(&60u32.to_be_bytes());
+                resp.extend_from_slice(&4u16.to_be_bytes());
+                resp.extend_from_slice(&[127, 0, 0, 1]);
+                let _ = upstream.send_to(&resp, peer).await;
+            }
+        });
+        (
+            Arc::new(DnsForwarder::new(up_addr, Duration::from_secs(1))),
+            Arc::new(DnsCache::new(Duration::from_secs(60), 100)),
+        )
+    }
+    async fn dns_no_answer() -> (Arc<DnsForwarder>, Arc<DnsCache>) {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let up_addr = upstream.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 512];
+            loop {
+                let (n, peer) = match upstream.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let mut resp = buf[..n].to_vec();
+                resp[2] = 0x81;
+                resp[3] = 0x80; // NOERROR, ancount 0
                 let _ = upstream.send_to(&resp, peer).await;
             }
         });
@@ -366,6 +427,34 @@ mod tests {
         let mut resp = [0_u8; 10];
         c.read_exact(&mut resp).await.expect("resp");
         resp[1]
+    }
+
+    #[tokio::test]
+    async fn blocked_state_rejects_before_forwarding() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind up");
+        let up = upstream(upstream_listener.local_addr().expect("up addr"));
+        let (dns, cache) = dns_ok().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_client(
+                stream,
+                ProtectionState::Blocked,
+                &auth(),
+                &policy_allow_example(),
+                &up,
+                &ConnectionPool::new(false),
+                &dns,
+                &cache,
+                &limits(),
+            )
+            .await
+        });
+        let rep = socks5_connect(addr, "alice", "secret", "example.com", 443).await;
+        let outcome = server.await.expect("join");
+        assert_eq!(rep, proxy::REP_NOT_ALLOWED);
+        assert!(matches!(outcome, HandleOutcome::Denied(_)));
     }
 
     #[tokio::test]
@@ -474,5 +563,115 @@ mod tests {
         assert_eq!(outcome, HandleOutcome::Denied(DecisionReason::DnsFailure));
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn dns_no_answer_blocks_without_upstream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind up");
+        let upstream_addr = upstream_listener.local_addr().expect("up addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Ok((_s, _)) = upstream_listener.accept().await {
+                    hits2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+        });
+        let up = upstream(upstream_addr);
+        let (dns, cache) = dns_no_answer().await;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_client(
+                stream,
+                ProtectionState::Up,
+                &auth(),
+                &policy_allow_example(),
+                &up,
+                &ConnectionPool::new(false),
+                &dns,
+                &cache,
+                &limits(),
+            )
+            .await
+        });
+        let rep = socks5_connect(addr, "alice", "secret", "example.com", 443).await;
+        let outcome = server.await.expect("join");
+        assert_eq!(rep, proxy::REP_GENERAL_FAILURE);
+        assert_eq!(outcome, HandleOutcome::Denied(DecisionReason::DnsFailure));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn r1_upstream_receives_resolved_ip_not_domain() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // mock upstream SOCKS5 that records CONNECT atyp
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind up");
+        let up_addr = up_listener.local_addr().expect("up addr");
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = up_listener.accept().await {
+                let mut h = [0u8; 2];
+                s.read_exact(&mut h).await.unwrap();
+                let mut methods = vec![0u8; h[1] as usize];
+                s.read_exact(&mut methods).await.unwrap();
+                s.write_all(&[0x05, 0x00]).await.unwrap();
+                let mut req = [0u8; 4];
+                s.read_exact(&mut req).await.unwrap();
+                seen2.lock().unwrap().push(req[3]); // atyp
+                                                    // consume addr
+                match req[3] {
+                    0x01 => {
+                        let mut b = [0u8; 6];
+                        s.read_exact(&mut b).await.unwrap();
+                    }
+                    0x03 => {
+                        let mut l = [0u8; 1];
+                        s.read_exact(&mut l).await.unwrap();
+                        let mut b = vec![0u8; l[0] as usize + 2];
+                        s.read_exact(&mut b).await.unwrap();
+                    }
+                    0x04 => {
+                        let mut b = [0u8; 18];
+                        s.read_exact(&mut b).await.unwrap();
+                    }
+                    _ => {}
+                }
+                s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                    .await
+                    .unwrap();
+            }
+        });
+        let up = upstream(up_addr);
+        let (dns, cache) = dns_ok().await; // returns 127.0.0.1
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            handle_client(
+                stream,
+                ProtectionState::Up,
+                &auth(),
+                &policy_allow_example(),
+                &up,
+                &ConnectionPool::new(false),
+                &dns,
+                &cache,
+                &limits(),
+            )
+            .await
+        });
+        let rep = socks5_connect(addr, "alice", "secret", "example.com", 443).await;
+        let outcome = server.await.expect("join");
+        assert_eq!(rep, 0x00);
+        assert_eq!(outcome, HandleOutcome::Forwarded);
+        let atyp = *seen.lock().unwrap().first().unwrap();
+        assert_eq!(
+            atyp, 0x01,
+            "expected IPv4 ATYP, got {atyp} (domain would be 0x03)"
+        );
     }
 }

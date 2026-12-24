@@ -4,7 +4,7 @@ trustLens 是一个基于 Rust 的网络隐私保护网关项目。
 
 目标：通过流量隔离、身份解耦、加密传输、出口管理和数据最小化，降低用户真实身份、网络位置、账号信息与网络活动之间的关联风险。
 
-> 状态：M1 用户态 MVP **实现中**（非完整可用产品）。已落地配置校验、策略/状态机、subject/session、SOCKS5 入站、受控上游转发、DNS 受控转发与缓存隔离基线；系统级 TUN/路由/DNS 接管未实现。
+> 状态：M1 用户态 MVP 基线（非完整可用产品）。已落地配置校验、策略/状态机、subject/session、SOCKS5 入站、受控上游转发、受控 DNS 解析与缓存隔离；域名目标按 R1 使用受控 DNS 解析结果建连（上游不二次解析域名）；系统级 TUN/路由/DNS 接管未实现。
 
 ## 快速检查
 
@@ -22,8 +22,14 @@ cargo test --workspace
 
 - 项目入口：[`AGENTS.md`](AGENTS.md)
 - 架构：[`docs/architecture.md`](docs/architecture.md)
-- OpenSpec：[`docs/openspec/`](docs/openspec/)（当前 change：`mvp-user-proxy-baseline`）
+- OpenSpec：[`docs/openspec/`](docs/openspec/)（主 specs 已同步；进行中 change 见 `docs/openspec/changes/`）
 - MVP 验收说明：[`docs/testing/mvp-acceptance.md`](docs/testing/mvp-acceptance.md)
+
+## 运行
+
+```bash
+cargo run -- config.example.toml
+```
 
 ## 关键边界
 

@@ -261,6 +261,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn socks5_rejects_unknown_atyp() {
+        let (addr, _server) = start_server().await;
+        let mut c = TcpStream::connect(addr).await.expect("connect");
+        c.write_all(&[0x05, 0x01, 0x02]).await.expect("greet");
+        let mut buf = [0_u8; 2];
+        c.read_exact(&mut buf).await.expect("method");
+        let payload = [
+            0x01, 5, b'a', b'l', b'i', b'c', b'e', 6, b's', b'e', b'c', b'r', b'e', b't',
+        ];
+        c.write_all(&payload).await.expect("auth");
+        let mut auth_resp = [0_u8; 2];
+        c.read_exact(&mut auth_resp).await.expect("auth resp");
+        assert_eq!(auth_resp[1], 0x00);
+        // CONNECT with unknown ATYP 0x09
+        c.write_all(&[0x05, 0x01, 0x00, 0x09]).await.expect("req");
+        let mut resp = [0_u8; 10];
+        c.read_exact(&mut resp).await.expect("resp");
+        assert_eq!(resp[1], REP_ADDR_NOT_SUPPORTED);
+    }
+
+    #[tokio::test]
     async fn socks5_rejects_bad_auth() {
         let (addr, _server) = start_server().await;
         let mut c = TcpStream::connect(addr).await.expect("connect");
