@@ -72,3 +72,10 @@ python3 tests/sandbox/leak_test.py
 - 启动日志包含边界告警：仅保护显式代理流量，未接管系统路由/防火墙/DNS。
 - DNS 监听服务不复用代理 subject 缓存。
 
+
+## M2 takeover 2A（隔离环境验收）
+
+- 前置：Linux，具备 `ip`/`nft`/`unshare -rn`；`TRUSTLENS_TAKEOVER_EXEC=authorized` 仅用于隔离 netns/VM。
+- 控制面：`tests/sandbox/takeover_apply_rollback_netns_test.sh` 验证未授权拒绝、授权 apply/rollback、故障注入回滚。
+- 数据面范围：TCP + DNS(53)；UDP(非53)/其他 L4 默认阻断（Fail Closed），记录原因码；不承诺匿名。
+- 未验证：真实宿主机 apply/rollback、真实 SSH 端到端豁免、全量 UDP/QUIC。

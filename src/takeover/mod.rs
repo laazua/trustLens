@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+pub mod dataplane;
 pub mod exec;
 pub mod nft;
 pub mod tun;
@@ -24,7 +25,7 @@ pub struct HelperRequest {
     pub config: Option<TakeoverApplyConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TakeoverApplyConfig {
     #[serde(default)]
@@ -39,6 +40,55 @@ pub struct TakeoverApplyConfig {
     pub dns_redirect_port: u16,
     #[serde(default)]
     pub block_dot: bool,
+    #[serde(default = "default_tun_name")]
+    pub tun_name: String,
+    #[serde(default = "default_tun_addr")]
+    pub tun_addr: String,
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
+    #[serde(default = "default_route_table")]
+    pub route_table: u32,
+    #[serde(default = "default_fwmark")]
+    pub fwmark: u32,
+    #[serde(default = "default_subject")]
+    pub subject: String,
+}
+
+impl Default for TakeoverApplyConfig {
+    fn default() -> Self {
+        Self {
+            uids: vec![],
+            cgroups: vec![],
+            fwmarks: vec![],
+            exempt_ports: vec![],
+            dns_redirect_port: 1053,
+            block_dot: true,
+            tun_name: default_tun_name(),
+            tun_addr: default_tun_addr(),
+            tun_mtu: 1500,
+            route_table: 100,
+            fwmark: 1,
+            subject: default_subject(),
+        }
+    }
+}
+fn default_tun_name() -> String {
+    "tl0".to_string()
+}
+fn default_tun_addr() -> String {
+    "10.77.0.1/30".to_string()
+}
+fn default_tun_mtu() -> u16 {
+    1500
+}
+fn default_route_table() -> u32 {
+    100
+}
+fn default_fwmark() -> u32 {
+    1
+}
+fn default_subject() -> String {
+    "takeover-subject".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -89,56 +139,160 @@ impl HelperRequest {
                     "dns_redirect_port 无效".to_string(),
                 ));
             }
+            if cfg.tun_name.trim().is_empty() || cfg.tun_name.contains('/') {
+                return Err(ContractError::InvalidConfig("tun_name 无效".to_string()));
+            }
+            if cfg.tun_mtu < 576 {
+                return Err(ContractError::InvalidConfig("tun_mtu 无效".to_string()));
+            }
+            if cfg.route_table == 0 || cfg.fwmark == 0 {
+                return Err(ContractError::InvalidConfig(
+                    "route/fwmark 无效".to_string(),
+                ));
+            }
+            if cfg.subject.trim().is_empty() {
+                return Err(ContractError::InvalidConfig("subject 为空".to_string()));
+            }
+            if !cfg.tun_addr.contains('/') {
+                return Err(ContractError::InvalidConfig("tun_addr 无效".to_string()));
+            }
         }
         Ok(())
     }
 }
 
-/// 最小权限入口：仅处理白名单动作；默认不修改宿主机网络。
-pub fn handle_request(req: &HelperRequest) -> HelperResponse {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecMode {
+    DryRefuse,
+    Authorized,
+}
+
+fn exec_authorized() -> bool {
+    std::env::var("TRUSTLENS_TAKEOVER_EXEC").ok().as_deref() == Some("authorized")
+}
+
+/// 最小权限入口：默认拒绝宿主机网络变更；仅显式授权路径可执行白名单动作。
+pub fn handle_request(req: &HelperRequest, mode: ExecMode) -> HelperResponse {
     match req.action {
         HelperAction::Status => {
             tracing::info!(action = "status", "takeover helper");
+            let s = nft::status_in_current_netns();
             HelperResponse {
                 version: CONTRACT_VERSION,
                 result: HelperResult::Ok,
-                message: "status: takeover not applied (no host changes)".to_string(),
+                message: if s.ok {
+                    format!(
+                        "status: applied ({})",
+                        s.message.lines().next().unwrap_or("ok")
+                    )
+                } else {
+                    "status: not applied".to_string()
+                },
             }
         }
         HelperAction::Apply => {
-            tracing::warn!(
-                action = "apply",
-                "takeover helper refused (host changes disabled)"
-            );
-            HelperResponse {
-                version: CONTRACT_VERSION,
-                result: HelperResult::Error,
-                message: "apply refused: host network changes require explicit isolated execution path (not enabled)".to_string(),
+            if mode != ExecMode::Authorized {
+                tracing::warn!(action = "apply", "takeover helper refused (not authorized)");
+                return HelperResponse { version: CONTRACT_VERSION, result: HelperResult::Error, message: "apply refused: explicit authorized execution required (set TRUSTLENS_TAKEOVER_EXEC=authorized)".to_string() };
+            }
+            let Some(cfg) = &req.config else {
+                return HelperResponse {
+                    version: CONTRACT_VERSION,
+                    result: HelperResult::Error,
+                    message: "apply missing config".to_string(),
+                };
+            };
+            tracing::info!(action = "apply", "takeover helper executing");
+            match apply_authorized(cfg) {
+                Ok(msg) => HelperResponse {
+                    version: CONTRACT_VERSION,
+                    result: HelperResult::Ok,
+                    message: msg,
+                },
+                Err(msg) => {
+                    tracing::error!(action = "apply", reason = %msg, "apply failed, rolled back");
+                    HelperResponse {
+                        version: CONTRACT_VERSION,
+                        result: HelperResult::Error,
+                        message: msg,
+                    }
+                }
             }
         }
         HelperAction::Rollback => {
-            tracing::info!(action = "rollback", "takeover helper no-op");
+            if mode != ExecMode::Authorized {
+                tracing::info!(action = "rollback", "takeover helper dry rollback");
+                return HelperResponse {
+                    version: CONTRACT_VERSION,
+                    result: HelperResult::Ok,
+                    message: "rollback: no-op (not authorized execution mode)".to_string(),
+                };
+            }
+            tracing::info!(action = "rollback", "takeover helper executing rollback");
+            let msg = rollback_authorized(None);
             HelperResponse {
                 version: CONTRACT_VERSION,
                 result: HelperResult::Ok,
-                message: "rollback: no-op (no takeover state applied)".to_string(),
+                message: msg,
             }
         }
     }
+}
+
+fn apply_authorized(cfg: &TakeoverApplyConfig) -> Result<String, String> {
+    if cfg.tun_name.trim().is_empty() {
+        return Err("invalid tun_name".to_string());
+    }
+    let _ = rollback_authorized(Some(cfg));
+    let t = tun::create_tun(&cfg.tun_name);
+    if !t.ok {
+        let _ = rollback_authorized(Some(cfg));
+        return Err(format!("tun create failed: {}", t.message));
+    }
+    let up = tun::up_tun(&cfg.tun_name, &cfg.tun_addr);
+    if !up.ok {
+        let _ = rollback_authorized(Some(cfg));
+        return Err(format!("tun up failed: {}", up.message));
+    }
+    let rt = tun::add_fwmark_route(cfg.route_table, cfg.fwmark, &cfg.tun_name);
+    if !rt.ok {
+        let _ = rollback_authorized(Some(cfg));
+        return Err(format!("route failed: {}", rt.message));
+    }
+    let nf = nft::apply_in_current_netns(cfg, cfg.dns_redirect_port, cfg.fwmark);
+    if !nf.ok {
+        let _ = rollback_authorized(Some(cfg));
+        return Err(format!("nft apply failed: {}", nf.message));
+    }
+    Ok("applied".to_string())
+}
+
+fn rollback_authorized(cfg: Option<&TakeoverApplyConfig>) -> String {
+    let _ = nft::rollback_in_current_netns();
+    if let Some(c) = cfg {
+        let _ = tun::rollback_tun(&c.tun_name, c.route_table, c.fwmark);
+    } else {
+        let _ = tun::rollback_tun("tl0", 100, 1);
+    }
+    "rolled back".to_string()
 }
 
 pub fn takeover_ready(cfg: &crate::config::TakeoverConfig) -> Result<(), String> {
     if !cfg.enabled {
         return Ok(());
     }
-    // Fail closed: enabled takeover requires explicit applied+verified state.
-    // M2 helper currently does not auto-apply host changes.
-    Err("takeover enabled but not applied/verified".to_string())
+    // Enabled takeover: startup may proceed, but forwarding remains blocked until dataplane is ready.
+    Ok(())
 }
 
 pub fn run_helper_stdio(input: &str) -> String {
+    let mode = if exec_authorized() {
+        ExecMode::Authorized
+    } else {
+        ExecMode::DryRefuse
+    };
     match HelperRequest::parse_json(input) {
-        Ok(req) => serde_json::to_string(&handle_request(&req)).unwrap_or_else(|_| {
+        Ok(req) => serde_json::to_string(&handle_request(&req, mode)).unwrap_or_else(|_| {
             "{\"version\":1,\"result\":\"error\",\"message\":\"serialize error\"}".to_string()
         }),
         Err(e) => serde_json::to_string(&HelperResponse {
@@ -195,7 +349,7 @@ mod tests {
     #[test]
     fn handle_apply_is_refused_no_side_effect() {
         let req = HelperRequest::parse_json(r#"{"version":1,"action":"apply","config":{"uids":[1000],"cgroups":[],"fwmarks":[],"exempt_ports":[],"dns_redirect_port":1053,"block_dot":true}}"#).expect("parse");
-        let resp = handle_request(&req);
+        let resp = handle_request(&req, ExecMode::DryRefuse);
         assert_eq!(resp.result, HelperResult::Error);
         assert!(resp.message.contains("refused"));
     }
@@ -203,7 +357,7 @@ mod tests {
     #[test]
     fn handle_status_ok() {
         let req = HelperRequest::parse_json(r#"{"version":1,"action":"status"}"#).expect("parse");
-        let resp = handle_request(&req);
+        let resp = handle_request(&req, ExecMode::DryRefuse);
         assert_eq!(resp.result, HelperResult::Ok);
     }
 
@@ -215,13 +369,13 @@ mod tests {
     }
 
     #[test]
-    fn takeover_ready_blocks_when_enabled() {
+    fn takeover_ready_allows_start_when_enabled() {
+        // startup allowed; runtime stays blocked until dataplane is ready
         let cfg = crate::config::TakeoverConfig {
             enabled: true,
             ..Default::default()
         };
-        let err = takeover_ready(&cfg).expect_err("must fail closed");
-        assert!(err.contains("not applied"));
+        assert!(takeover_ready(&cfg).is_ok());
     }
 
     #[test]
