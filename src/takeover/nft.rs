@@ -140,6 +140,7 @@ mod tests {
             exempt_ports: vec![22],
             dns_redirect_port: 1053,
             block_dot: true,
+            ..Default::default()
         }
     }
 

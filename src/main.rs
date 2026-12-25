@@ -39,6 +39,7 @@ async fn main() {
             exempt_ports: vec![22],
             dns_redirect_port: 1053,
             block_dot: true,
+            ..Default::default()
         };
         print!("{}", takeover::nft::render_nft_rules(&cfg, 1053, 1));
         return;

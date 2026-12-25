@@ -269,7 +269,7 @@ fn validate_positive(field: &str, value: usize) -> Result<(), ConfigError> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeoverConfig {
     #[serde(default)]
@@ -280,6 +280,54 @@ pub struct TakeoverConfig {
     pub exemptions: TakeoverExemptions,
     #[serde(default)]
     pub dns_redirect: DnsRedirectConfig,
+    #[serde(default = "default_takeover_subject")]
+    pub subject: String,
+    #[serde(default = "default_tun_name")]
+    pub tun_name: String,
+    #[serde(default = "default_tun_addr")]
+    pub tun_addr: String,
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
+    #[serde(default = "default_route_table")]
+    pub route_table: u32,
+    #[serde(default = "default_fwmark")]
+    pub fwmark: u32,
+}
+
+impl Default for TakeoverConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            selectors: TakeoverSelectors::default(),
+            exemptions: TakeoverExemptions::default(),
+            dns_redirect: DnsRedirectConfig::default(),
+            subject: default_takeover_subject(),
+            tun_name: default_tun_name(),
+            tun_addr: default_tun_addr(),
+            tun_mtu: default_tun_mtu(),
+            route_table: default_route_table(),
+            fwmark: default_fwmark(),
+        }
+    }
+}
+
+fn default_takeover_subject() -> String {
+    "takeover-subject".to_string()
+}
+fn default_tun_name() -> String {
+    "tl0".to_string()
+}
+fn default_tun_addr() -> String {
+    "10.77.0.1/30".to_string()
+}
+const fn default_tun_mtu() -> u16 {
+    1500
+}
+const fn default_route_table() -> u32 {
+    100
+}
+const fn default_fwmark() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -402,8 +450,61 @@ impl TakeoverConfig {
                 ));
             }
         }
+        if self.subject.trim().is_empty() {
+            return Err(ConfigError::Validation(
+                "takeover.subject 不能为空".to_string(),
+            ));
+        }
+        if self.tun_name.trim().is_empty()
+            || self.tun_name.contains('/')
+            || self.tun_name.contains(' ')
+        {
+            return Err(ConfigError::Validation(
+                "takeover.tun_name 无效".to_string(),
+            ));
+        }
+        validate_cidr("takeover.tun_addr", &self.tun_addr)?;
+        if self.tun_mtu < 576 {
+            return Err(ConfigError::Validation(
+                "takeover.tun_mtu 必须 >= 576".to_string(),
+            ));
+        }
+        if self.route_table == 0 {
+            return Err(ConfigError::Validation(
+                "takeover.route_table 必须 > 0".to_string(),
+            ));
+        }
+        if self.fwmark == 0 {
+            return Err(ConfigError::Validation(
+                "takeover.fwmark 必须 > 0".to_string(),
+            ));
+        }
         Ok(())
     }
+}
+
+fn validate_cidr(field: &str, value: &str) -> Result<(), ConfigError> {
+    let (ip, prefix) = value
+        .split_once('/')
+        .ok_or_else(|| ConfigError::Validation(format!("{field} 必须是 CIDR")))?;
+    ip.parse::<std::net::IpAddr>()
+        .map_err(|_| ConfigError::Validation(format!("{field} IP 无效")))?;
+    let p: u8 = prefix
+        .parse()
+        .map_err(|_| ConfigError::Validation(format!("{field} prefix 无效")))?;
+    let max = if ip
+        .parse::<std::net::IpAddr>()
+        .map(|a| a.is_ipv4())
+        .unwrap_or(false)
+    {
+        32
+    } else {
+        128
+    };
+    if p > max {
+        return Err(ConfigError::Validation(format!("{field} prefix 超范围")));
+    }
+    Ok(())
 }
 
 fn validate_positive_u64(field: &str, value: u64) -> Result<(), ConfigError> {
@@ -654,5 +755,56 @@ mod obs_tests {
             allow_non_loopback: false,
         };
         assert!(c.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod takeover_cfg_tests {
+    use super::*;
+    fn base() -> Config {
+        Config::parse(
+            r#"
+[listen]
+addr = "127.0.0.1:1080"
+[auth]
+[[auth.users]]
+username = "u"
+password = "p"
+[upstream]
+socks5_addr = "127.0.0.1:9000"
+[dns]
+listen_addr = "127.0.0.1:1053"
+upstream = "1.1.1.1:53"
+"#,
+        )
+        .expect("base")
+    }
+    #[test]
+    fn takeover_defaults_ok() {
+        let c = base();
+        assert!(!c.takeover.enabled);
+        assert_eq!(c.takeover.tun_name, "tl0");
+        assert_eq!(c.takeover.tun_mtu, 1500);
+    }
+    #[test]
+    fn takeover_rejects_bad_cidr() {
+        let mut c = base();
+        c.takeover.enabled = true;
+        c.takeover.selectors.uids = vec![1000];
+        c.takeover.tun_addr = "bad".to_string();
+        let e = c.takeover.validate().expect_err("bad cidr");
+        assert!(e.to_string().contains("CIDR") || e.to_string().contains("tun_addr"));
+    }
+    #[test]
+    fn takeover_rejects_bad_mtu_and_empty_subject() {
+        let mut c = base();
+        c.takeover.enabled = true;
+        c.takeover.selectors.uids = vec![1000];
+        c.takeover.tun_mtu = 100;
+        assert!(c.takeover.validate().is_err());
+        c.takeover.tun_mtu = 1500;
+        c.takeover.subject = "".to_string();
+        assert!(c.takeover.validate().is_err());
     }
 }

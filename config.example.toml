@@ -28,8 +28,15 @@ dns_cache_ttl_secs = 60
 dns_cache_max_entries = 1024
 
 # M2 系统接管（默认关闭；仅 Linux；需显式 apply/rollback；不改宿主机 DNS 配置文件）
+# 2A MVP: TCP + DNS(53) 经 TUN/受控链路；UDP(非53)/其他L4 默认阻断(Fail Closed)；不承诺匿名。
 # [takeover]
 # enabled = false
+# subject = "takeover-subject"
+# tun_name = "tl0"
+# tun_addr = "10.77.0.1/30"
+# tun_mtu = 1500
+# route_table = 100
+# fwmark = 1
 # [takeover.selectors]
 # uids = [1000]
 # cgroups = []

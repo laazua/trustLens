@@ -48,5 +48,5 @@ M1 中受保护流量 MUST 仅通过配置的单一上游出口转发。系统 M
 - **THEN** 系统进入 degraded 或 blocked 状态并拒绝新的受保护转发请求
 
 #### Scenario: 接管模式下依赖失效
-- **WHEN** 系统接管模式启用且 TUN、路由、nftables 或 DNS 重定向处于不可用状态
+- **WHEN** 系统接管模式启用且 TUN、路由、nftables、DNS 重定向或 TUN 数据面处于不可用状态
 - **THEN** 系统阻断选中范围内的受保护流量并不放行直连
