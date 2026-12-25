@@ -17,6 +17,10 @@
 - **WHEN** 配置尝试将入站监听地址设置为非回环地址且未显式启用该暴露
 - **THEN** 系统拒绝该配置并不进入可转发状态
 
+#### Scenario: IPv6 目标 CONNECT 请求
+- **WHEN** 已授权客户端发送目标为 IPv6 地址的合法 CONNECT 请求
+- **THEN** 系统按同一认证、策略、DNS/Fail Closed 规则处理该请求
+
 ### Requirement: 拒绝不支持的 SOCKS5 请求
 系统 MUST 拒绝畸形、未支持的 SOCKS5 版本、认证方法、命令或地址类型。系统 MUST NOT 因不支持请求而崩溃或绕过后续授权/策略检查；不支持的 UDP/地址族能力 MUST 以明确错误拒绝，不得静默直连。
 

@@ -581,6 +581,63 @@ fn skip_name(msg: &[u8], mut pos: usize) -> Result<usize, DnsError> {
     }
 }
 
+pub fn extract_first_aaaa(response: &[u8]) -> Result<std::net::Ipv6Addr, DnsError> {
+    if response.len() < 12 {
+        return Err(DnsError::Invalid("响应过短".to_string()));
+    }
+    let flags = u16::from_be_bytes([response[2], response[3]]);
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        return Err(DnsError::Invalid(format!("dns rcode={rcode}")));
+    }
+    let qdcount = u16::from_be_bytes([response[4], response[5]]) as usize;
+    let ancount = u16::from_be_bytes([response[6], response[7]]) as usize;
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_name(response, pos)?;
+        pos = pos
+            .checked_add(4)
+            .ok_or_else(|| DnsError::Invalid("q overflow".to_string()))?;
+    }
+    for _ in 0..ancount {
+        pos = skip_name(response, pos)?;
+        if pos + 10 > response.len() {
+            return Err(DnsError::Invalid("rr overrun".to_string()));
+        }
+        let rtype = u16::from_be_bytes([response[pos], response[pos + 1]]);
+        let rdlen = u16::from_be_bytes([response[pos + 8], response[pos + 9]]) as usize;
+        let rdata_pos = pos + 10;
+        if rdata_pos + rdlen > response.len() {
+            return Err(DnsError::Invalid("rdata overrun".to_string()));
+        }
+        if rtype == 28 && rdlen == 16 {
+            let b: [u8; 16] = response[rdata_pos..rdata_pos + 16]
+                .try_into()
+                .map_err(|_| DnsError::Invalid("aaaa record".to_string()))?;
+            return Ok(std::net::Ipv6Addr::from(b));
+        }
+        pos = rdata_pos + rdlen;
+    }
+    Err(DnsError::Invalid("no AAAA record".to_string()))
+}
+
+pub fn build_aaaa_query(id: u16, name: &str) -> Vec<u8> {
+    let mut q = vec![0_u8; 12];
+    q[0] = (id >> 8) as u8;
+    q[1] = (id & 0xff) as u8;
+    q[2] = 0x01;
+    q[5] = 0x01;
+    for label in name.trim_end_matches('.').split('.') {
+        let bytes = label.as_bytes();
+        q.push(bytes.len() as u8);
+        q.extend_from_slice(bytes);
+    }
+    q.push(0);
+    q.extend_from_slice(&28u16.to_be_bytes()); // AAAA
+    q.extend_from_slice(&1u16.to_be_bytes()); // IN
+    q
+}
+
 pub fn build_a_query(id: u16, name: &str) -> Vec<u8> {
     let mut q = vec![0_u8; 12];
     q[0] = (id >> 8) as u8;
@@ -616,4 +673,178 @@ pub async fn resolve_with_cache(
     let resp = forwarder.forward(query).await?; // 失败则阻断，不回退
     cache.insert(key, resp.clone());
     Ok(resp)
+}
+
+/// V1: A 优先，无可用 A 再 AAAA；均走受控 DNS+缓存，失败则 Fail Closed。
+pub async fn resolve_ip_v1(
+    forwarder: &DnsForwarder,
+    cache: &DnsCache,
+    subject: &SubjectId,
+    host: &str,
+) -> Result<std::net::IpAddr, DnsError> {
+    let q_a = build_a_query(0x1234, host);
+    let a = resolve_with_cache(forwarder, cache, subject, &q_a).await;
+    if let Ok(resp) = a {
+        if let Ok(ip) = extract_first_a(&resp) {
+            return Ok(std::net::IpAddr::V4(ip));
+        }
+    }
+    let q_aaaa = build_aaaa_query(0x1235, host);
+    let resp6 = resolve_with_cache(forwarder, cache, subject, &q_aaaa).await?;
+    let ip6 = extract_first_aaaa(&resp6)?;
+    Ok(std::net::IpAddr::V6(ip6))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod v1_tests {
+    use super::*;
+    use tokio::net::UdpSocket;
+
+    fn build_response(id: u16, name: &str, rtype: u16, rdata: &[u8]) -> Vec<u8> {
+        let mut q = build_a_query(id, name);
+        if rtype == 28 {
+            // patch qtype to AAAA
+            let l = q.len();
+            q[l - 4] = 0;
+            q[l - 3] = 28;
+        }
+        let mut r = q.clone();
+        r[2] = 0x81;
+        r[3] = 0x80; // response, no error
+        r[6] = 0;
+        r[7] = 1; // ancount=1
+                  // answer name pointer to question
+        r.extend_from_slice(&[0xC0, 0x0C]);
+        r.extend_from_slice(&rtype.to_be_bytes());
+        r.extend_from_slice(&1u16.to_be_bytes()); // class IN
+        r.extend_from_slice(&60u32.to_be_bytes()); // ttl
+        r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+        r.extend_from_slice(rdata);
+        r
+    }
+
+    #[test]
+    fn extract_aaaa_ok() {
+        let ip: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let resp = build_response(0x1, "example.com", 28, &ip.octets());
+        let got = extract_first_aaaa(&resp).expect("aaaa");
+        assert_eq!(got, ip);
+    }
+
+    #[test]
+    fn extract_aaaa_no_record() {
+        let resp = build_response(0x1, "example.com", 1, &[1, 2, 3, 4]);
+        let err = extract_first_aaaa(&resp).expect_err("no aaaa");
+        assert!(format!("{err}").contains("no AAAA"));
+    }
+
+    #[tokio::test]
+    async fn v1_prefers_a_then_aaaa() {
+        // upstream returns A for A query, AAAA for AAAA query
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let up_addr = upstream.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 1500];
+            loop {
+                let (n, peer) = match upstream.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let q = &buf[..n];
+                // detect qtype from end of question
+                let qtype = u16::from_be_bytes([q[n - 4], q[n - 3]]);
+                let name = "a.example";
+                let resp = if qtype == 1 {
+                    build_response(
+                        u16::from_be_bytes([q[0], q[1]]),
+                        name,
+                        1,
+                        &[93, 184, 216, 34],
+                    )
+                } else {
+                    let ip: std::net::Ipv6Addr = "2001:db8::2".parse().unwrap();
+                    build_response(u16::from_be_bytes([q[0], q[1]]), name, 28, &ip.octets())
+                };
+                let _ = upstream.send_to(&resp, peer).await;
+            }
+        });
+        let fwd = DnsForwarder::new(up_addr, std::time::Duration::from_secs(1));
+        let cache = DnsCache::new(std::time::Duration::from_secs(60), 100);
+        let sid = SubjectId::new("u").unwrap();
+        let ip = resolve_ip_v1(&fwd, &cache, &sid, "a.example")
+            .await
+            .expect("ip");
+        assert_eq!(
+            ip,
+            std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34))
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_falls_back_to_aaaa() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let up_addr = upstream.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 1500];
+            loop {
+                let (n, peer) = match upstream.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let q = &buf[..n];
+                let qtype = u16::from_be_bytes([q[n - 4], q[n - 3]]);
+                let name = "v6.example";
+                let resp = if qtype == 1 {
+                    // NOERROR but no A answer
+                    let mut r = q.to_vec();
+                    r[2] = 0x81;
+                    r[3] = 0x80;
+                    r[6] = 0;
+                    r[7] = 0;
+                    r
+                } else {
+                    let ip: std::net::Ipv6Addr = "2001:db8::9".parse().unwrap();
+                    build_response(u16::from_be_bytes([q[0], q[1]]), name, 28, &ip.octets())
+                };
+                let _ = upstream.send_to(&resp, peer).await;
+            }
+        });
+        let fwd = DnsForwarder::new(up_addr, std::time::Duration::from_secs(1));
+        let cache = DnsCache::new(std::time::Duration::from_secs(60), 100);
+        let sid = SubjectId::new("u").unwrap();
+        let ip = resolve_ip_v1(&fwd, &cache, &sid, "v6.example")
+            .await
+            .expect("ip");
+        assert_eq!(ip, "2001:db8::9".parse::<std::net::IpAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn v1_fails_closed_when_both_missing() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let up_addr = upstream.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let mut buf = [0_u8; 1500];
+            loop {
+                let (n, peer) = match upstream.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let q = &buf[..n];
+                let mut r = q.to_vec();
+                r[2] = 0x81;
+                r[3] = 0x80;
+                r[6] = 0;
+                r[7] = 0; // no answers
+                let _ = upstream.send_to(&r, peer).await;
+            }
+        });
+        let fwd = DnsForwarder::new(up_addr, std::time::Duration::from_secs(1));
+        let cache = DnsCache::new(std::time::Duration::from_secs(60), 100);
+        let sid = SubjectId::new("u").unwrap();
+        let err = resolve_ip_v1(&fwd, &cache, &sid, "none.example")
+            .await
+            .expect_err("must fail");
+        let _ = err;
+    }
 }

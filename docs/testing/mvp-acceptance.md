@@ -18,6 +18,16 @@ cargo test --workspace
 - 系统 DNS 未接管声明：M1 不修改系统 DNS，需在文档中提示用户显式配置代理/DNS。
 - 并发隔离：多 subject 并发压测，确认缓存/连接上下文无串用。
 
+## 观测面 O1
+- 配置 `[observability] enabled=true` 后可在回环访问 `/healthz` `/readyz` `/status`。
+- `ready=false` 当状态为 init/degraded/blocked/shutdown/policy_ready。
+- 响应仅白名单字段，无敏感信息。
+
+## IPv6 / AAAA（V1）
+- 域名解析：A 优先，无可用 A 再 AAAA；两者都走受控 DNS/缓存/Fail Closed。
+- SOCKS5 目标 IPv6 地址受同一策略/上游路径约束。
+- 未实现 Happy Eyeballs；IPv6 上游不可达时阻断。
+
 ## 已知限制
 
 - M1 不接管系统路由/防火墙/DNS。

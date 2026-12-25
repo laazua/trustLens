@@ -26,3 +26,25 @@ connect_timeout_ms = 10000
 dns_timeout_ms = 3000
 dns_cache_ttl_secs = 60
 dns_cache_max_entries = 1024
+
+# M2 系统接管（默认关闭；仅 Linux；需显式 apply/rollback；不改宿主机 DNS 配置文件）
+# [takeover]
+# enabled = false
+# [takeover.selectors]
+# uids = [1000]
+# cgroups = []
+# fwmarks = []
+# [takeover.exemptions]
+# ports = [22]
+# cidrs = []
+# [takeover.dns_redirect]
+# enabled = true
+# listen_port = 1053
+# block_dot = true
+
+
+# M2 观测面 O1（默认关闭；本地回环只读）
+# [observability]
+# enabled = false
+# listen_addr = "127.0.0.1:9090"
+# allow_non_loopback = false

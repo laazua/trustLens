@@ -32,6 +32,10 @@ pub struct Config {
     pub policy: PolicyConfig,
     #[serde(default)]
     pub limits: LimitsConfig,
+    #[serde(default)]
+    pub takeover: TakeoverConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -231,6 +235,8 @@ impl Config {
             "limits.dns_cache_max_entries",
             self.limits.dns_cache_max_entries,
         )?;
+        self.takeover.validate()?;
+        self.observability.validate()?;
 
         Ok(())
     }
@@ -263,6 +269,143 @@ fn validate_positive(field: &str, value: usize) -> Result<(), ConfigError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub selectors: TakeoverSelectors,
+    #[serde(default)]
+    pub exemptions: TakeoverExemptions,
+    #[serde(default)]
+    pub dns_redirect: DnsRedirectConfig,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverSelectors {
+    #[serde(default)]
+    pub uids: Vec<u32>,
+    #[serde(default)]
+    pub cgroups: Vec<String>,
+    #[serde(default)]
+    pub fwmarks: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct TakeoverExemptions {
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsRedirectConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_dns_redirect_port")]
+    pub listen_port: u16,
+    #[serde(default = "default_true")]
+    pub block_dot: bool,
+}
+
+impl Default for DnsRedirectConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            listen_port: default_dns_redirect_port(),
+            block_dot: true,
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+const fn default_dns_redirect_port() -> u16 {
+    1053
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservabilityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_obs_addr")]
+    pub listen_addr: SocketAddr,
+    #[serde(default)]
+    pub allow_non_loopback: bool,
+}
+
+fn default_obs_addr() -> SocketAddr {
+    SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9090))
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_addr: default_obs_addr(),
+            allow_non_loopback: false,
+        }
+    }
+}
+
+impl ObservabilityConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !self.listen_addr.ip().is_loopback() && !self.allow_non_loopback {
+            return Err(ConfigError::Validation(
+                "observability.listen_addr 非回环地址需显式设置 allow_non_loopback=true"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl TakeoverConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.selectors.uids.is_empty()
+            && self.selectors.cgroups.is_empty()
+            && self.selectors.fwmarks.is_empty()
+        {
+            return Err(ConfigError::Validation(
+                "takeover.enabled=true 但未配置任何 selector(uid/cgroup/fwmark)".to_string(),
+            ));
+        }
+        for c in &self.selectors.cgroups {
+            if c.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "takeover.selectors.cgroups 含空值".to_string(),
+                ));
+            }
+        }
+        if self.dns_redirect.enabled && self.dns_redirect.listen_port == 0 {
+            return Err(ConfigError::Validation(
+                "takeover.dns_redirect.listen_port 无效".to_string(),
+            ));
+        }
+        for cidr in &self.exemptions.cidrs {
+            if cidr.trim().is_empty() {
+                return Err(ConfigError::Validation(
+                    "takeover.exemptions.cidrs 含空值".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn validate_positive_u64(field: &str, value: u64) -> Result<(), ConfigError> {
     if value == 0 {
         return Err(ConfigError::Validation(format!("{field} 必须大于 0")));
@@ -271,6 +414,7 @@ fn validate_positive_u64(field: &str, value: u64) -> Result<(), ConfigError> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -426,5 +570,89 @@ upstream = "1.1.1.1:53"
         assert!(s.contains("alice"));
         assert!(s.contains("[REDACTED]"));
         assert!(!s.contains("super-secret"));
+    }
+
+    fn base_cfg() -> &'static str {
+        r#"
+[listen]
+addr = "127.0.0.1:1080"
+
+[auth]
+[[auth.users]]
+username = "u"
+password = "p"
+
+[upstream]
+socks5_addr = "127.0.0.1:9000"
+
+[dns]
+listen_addr = "127.0.0.1:1053"
+upstream = "1.1.1.1:53"
+"#
+    }
+
+    #[test]
+    fn takeover_defaults_disabled() {
+        let cfg = Config::parse(base_cfg()).expect("parse");
+        assert!(!cfg.takeover.enabled);
+    }
+
+    #[test]
+    fn takeover_enabled_requires_selector() {
+        let input = format!("{}\n[takeover]\nenabled = true\n", base_cfg());
+        let err = match Config::parse(&input) {
+            Ok(_) => panic!("应失败"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("selector"));
+    }
+
+    #[test]
+    fn takeover_enabled_with_uid_selector_ok() {
+        let input = format!(
+            "{}\n[takeover]\nenabled = true\n[takeover.selectors]\nuids = [1000]\n",
+            base_cfg()
+        );
+        let cfg = Config::parse(&input).expect("parse");
+        assert!(cfg.takeover.enabled);
+        assert_eq!(cfg.takeover.selectors.uids, vec![1000]);
+    }
+
+    #[test]
+    fn takeover_rejects_empty_cgroup() {
+        let input = format!(
+            "{}\n[takeover]\nenabled = true\n[takeover.selectors]\ncgroups = [\"\"]\n",
+            base_cfg()
+        );
+        let err = match Config::parse(&input) {
+            Ok(_) => panic!("应失败"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cgroups"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod obs_tests {
+    use super::*;
+    #[test]
+    fn observability_non_loopback_rejected() {
+        let c = ObservabilityConfig {
+            enabled: true,
+            listen_addr: "0.0.0.0:9090".parse().unwrap(),
+            allow_non_loopback: false,
+        };
+        let err = c.validate().expect_err("must reject");
+        assert!(err.to_string().contains("非回环"));
+    }
+    #[test]
+    fn observability_loopback_ok() {
+        let c = ObservabilityConfig {
+            enabled: true,
+            listen_addr: "127.0.0.1:9090".parse().unwrap(),
+            allow_non_loopback: false,
+        };
+        assert!(c.validate().is_ok());
     }
 }

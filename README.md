@@ -4,7 +4,7 @@ trustLens 是一个基于 Rust 的网络隐私保护网关项目。
 
 目标：通过流量隔离、身份解耦、加密传输、出口管理和数据最小化，降低用户真实身份、网络位置、账号信息与网络活动之间的关联风险。
 
-> 状态：M1 用户态 MVP 基线（非完整可用产品）。已落地配置校验、策略/状态机、subject/session、SOCKS5 入站、受控上游转发、受控 DNS 解析与缓存隔离；域名目标按 R1 使用受控 DNS 解析结果建连（上游不二次解析域名）；系统级 TUN/路由/DNS 接管未实现。
+> 状态：M1 用户态 MVP 基线（非完整可用产品）。已落地配置校验、策略/状态机、subject/session、SOCKS5 入站、受控上游转发、受控 DNS 解析与缓存隔离；域名目标按 R1/V1 使用受控 DNS 解析结果建连（A 优先、无 A 回退 AAAA；上游不二次解析域名）；系统级 TUN/路由/DNS 接管未实现。
 
 ## 快速检查
 
@@ -31,8 +31,19 @@ cargo test --workspace
 cargo run -- config.example.toml
 ```
 
+## 观测面 O1（已实现最小基线）
+- 可选本地回环只读端点：`/healthz` `/readyz` `/status`（默认关闭，默认 127.0.0.1）。
+- 状态/原因码计数白名单输出；不暴露凭据/完整 URL/请求体/DNS 明细。
+- 非回环监听需显式 `allow_non_loopback=true`。
+
+## M2 系统接管（规划/骨架）
+
+- 代码含 `[takeover]` 配置校验与 helper 白名单契约（默认关闭）；实际宿主机 apply/rollback 需在隔离环境显式执行，不自动修改宿主机网络。
+- 目标：A2(uid/cgroup/fwmark)+P1(最小特权助手)+D1(53 重定向，不改 resolv.conf)。
+
 ## 关键边界
 
 - 不承诺绝对匿名/不可追踪。
 - 受保护流量 Fail Closed：上游/策略/DNS 不可用时阻断，不静默直连。
 - M1 仅保护显式配置代理的流量；不接管系统 DNS/路由/防火墙。
+- IPv6：SOCKS5 支持 IPv6 目标；域名解析 V1（A 优先，AAAA 回退），无可用地址 Fail Closed；不做 Happy Eyeballs。
