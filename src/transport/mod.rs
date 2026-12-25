@@ -117,6 +117,70 @@ impl Socks5Upstream {
     }
 }
 
+use crate::core::SubjectId;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ConnectionKey {
+    pub subject: SubjectId,
+    pub target: String,
+    pub upstream_addr: SocketAddr,
+}
+
+#[derive(Debug, Clone)]
+pub struct ConnectionLease {
+    pub key: ConnectionKey,
+    pub _reused: bool,
+}
+
+#[derive(Debug, Default)]
+struct PoolInner {
+    idle: HashMap<ConnectionKey, usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ConnectionPool {
+    inner: Arc<Mutex<PoolInner>>,
+    reuse_enabled: bool,
+}
+
+impl ConnectionPool {
+    pub fn new(reuse_enabled: bool) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner::default())),
+            reuse_enabled,
+        }
+    }
+
+    pub fn acquire(&self, key: ConnectionKey) -> ConnectionLease {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if self.reuse_enabled {
+            if let Some(count) = g.idle.get_mut(&key) {
+                if *count > 0 {
+                    *count -= 1;
+                    if *count == 0 {
+                        g.idle.remove(&key);
+                    }
+                    return ConnectionLease { key, _reused: true };
+                }
+            }
+        }
+        ConnectionLease {
+            key,
+            _reused: false,
+        }
+    }
+
+    pub fn release(&self, lease: ConnectionLease) {
+        if !self.reuse_enabled {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        *g.idle.entry(lease.key).or_insert(0) += 1;
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
@@ -245,69 +309,5 @@ mod tests {
         pool.release(lease1);
         let lease2 = pool.acquire(key);
         assert!(!lease2._reused);
-    }
-}
-
-use crate::core::SubjectId;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ConnectionKey {
-    pub subject: SubjectId,
-    pub target: String,
-    pub upstream_addr: SocketAddr,
-}
-
-#[derive(Debug, Clone)]
-pub struct ConnectionLease {
-    pub key: ConnectionKey,
-    pub _reused: bool,
-}
-
-#[derive(Debug, Default)]
-struct PoolInner {
-    idle: HashMap<ConnectionKey, usize>,
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct ConnectionPool {
-    inner: Arc<Mutex<PoolInner>>,
-    reuse_enabled: bool,
-}
-
-impl ConnectionPool {
-    pub fn new(reuse_enabled: bool) -> Self {
-        Self {
-            inner: Arc::new(Mutex::new(PoolInner::default())),
-            reuse_enabled,
-        }
-    }
-
-    pub fn acquire(&self, key: ConnectionKey) -> ConnectionLease {
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if self.reuse_enabled {
-            if let Some(count) = g.idle.get_mut(&key) {
-                if *count > 0 {
-                    *count -= 1;
-                    if *count == 0 {
-                        g.idle.remove(&key);
-                    }
-                    return ConnectionLease { key, _reused: true };
-                }
-            }
-        }
-        ConnectionLease {
-            key,
-            _reused: false,
-        }
-    }
-
-    pub fn release(&self, lease: ConnectionLease) {
-        if !self.reuse_enabled {
-            return;
-        }
-        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        *g.idle.entry(lease.key).or_insert(0) += 1;
     }
 }
