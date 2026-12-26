@@ -184,7 +184,20 @@ pub struct MetricsSnapshot {
     pub state_blocked: u64,
 }
 
-pub fn status_json(state: crate::core::ProtectionState, metrics: &MetricsSnapshot) -> String {
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DataplaneSnapshot {
+    pub tcp_flows: u64,
+    pub tcp_denied: u64,
+    pub udp_blocked: u64,
+    pub other_blocked: u64,
+    pub errors: u64,
+}
+
+pub fn status_json(
+    state: crate::core::ProtectionState,
+    metrics: &MetricsSnapshot,
+    dataplane: &DataplaneSnapshot,
+) -> String {
     let (state_str, ready) = match state {
         crate::core::ProtectionState::Up => ("up", true),
         crate::core::ProtectionState::Init => ("init", false),
@@ -194,8 +207,19 @@ pub fn status_json(state: crate::core::ProtectionState, metrics: &MetricsSnapsho
         crate::core::ProtectionState::Shutdown => ("shutdown", false),
     };
     format!(
-        "{{\"state\":\"{}\",\"ready\":{},\"counters\":{{\"auth_failures\":{},\"policy_denied\":{},\"dns_failures\":{},\"upstream_failures\":{},\"state_blocked\":{}}}}}",
-        state_str, ready, metrics.auth_failures, metrics.policy_denied, metrics.dns_failures, metrics.upstream_failures, metrics.state_blocked
+        "{{\"state\":\"{}\",\"ready\":{},\"counters\":{{\"auth_failures\":{},\"policy_denied\":{},\"dns_failures\":{},\"upstream_failures\":{},\"state_blocked\":{}}},\"dataplane\":{{\"tcp_flows\":{},\"tcp_denied\":{},\"udp_blocked\":{},\"other_blocked\":{},\"errors\":{}}}}}",
+        state_str,
+        ready,
+        metrics.auth_failures,
+        metrics.policy_denied,
+        metrics.dns_failures,
+        metrics.upstream_failures,
+        metrics.state_blocked,
+        dataplane.tcp_flows,
+        dataplane.tcp_denied,
+        dataplane.udp_blocked,
+        dataplane.other_blocked,
+        dataplane.errors
     )
 }
 
@@ -203,6 +227,7 @@ pub async fn serve_status(
     addr: std::net::SocketAddr,
     state: Arc<std::sync::RwLock<crate::core::ProtectionState>>,
     metrics: Arc<Metrics>,
+    dataplane: Arc<crate::takeover::dataplane::DataplaneCounters>,
 ) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::info!(addr = %addr, "observability 监听已启动");
@@ -210,6 +235,7 @@ pub async fn serve_status(
         let (mut stream, _) = listener.accept().await?;
         let st = state.clone();
         let m = metrics.clone();
+        let dp_c = dataplane.clone();
         tokio::spawn(async move {
             let mut buf = [0u8; 1024];
             let n = match tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
@@ -224,6 +250,7 @@ pub async fn serve_status(
                 .unwrap_or("/");
             let s = *st.read().unwrap_or_else(|e| e.into_inner());
             let snap = m.snapshot();
+            let dp = crate::takeover::dataplane::DataplaneCounters::snapshot_from(&dp_c);
             let (code, body) = match path {
                 "/healthz" => (
                     "200 OK",
@@ -246,7 +273,7 @@ pub async fn serve_status(
                         ("503 Service Unavailable", "{\"ready\":false}".to_string())
                     }
                 }
-                "/status" => ("200 OK", status_json(s, &snap)),
+                "/status" => ("200 OK", status_json(s, &snap, &dp)),
                 _ => ("404 Not Found", "{\"error\":\"not_found\"}".to_string()),
             };
             let resp = format!("HTTP/1.1 {code}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
@@ -282,8 +309,11 @@ mod serve_tests {
         m.inc_policy_denied();
         let st = state.clone();
         let m2 = m.clone();
+        let dp = crate::takeover::dataplane::DataplaneCounters::new();
+        dp.udp_blocked
+            .store(2, std::sync::atomic::Ordering::Relaxed);
         tokio::spawn(async move {
-            let _ = serve_status(addr, st, m2).await;
+            let _ = serve_status(addr, st, m2, dp).await;
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let resp = http_get(addr, "/status").await;

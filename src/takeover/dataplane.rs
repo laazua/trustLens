@@ -26,6 +26,15 @@ impl DataplaneCounters {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
+    pub fn snapshot_from(c: &Self) -> crate::observability::DataplaneSnapshot {
+        crate::observability::DataplaneSnapshot {
+            tcp_flows: c.tcp_flows.load(Ordering::Relaxed),
+            tcp_denied: c.tcp_denied.load(Ordering::Relaxed),
+            udp_blocked: c.udp_blocked.load(Ordering::Relaxed),
+            other_blocked: c.other_blocked.load(Ordering::Relaxed),
+            errors: c.errors.load(Ordering::Relaxed),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -588,6 +597,123 @@ upstream = "1.1.1.1:53"
         let dst = SocketAddrV4::new(Ipv4Addr::new(93, 184, 216, 34), 443);
         let err = connect_upstream_blocking(&ctx, dst).expect_err("policy deny");
         assert!(err.contains("policy denied"));
+    }
+
+    fn start_fake_socks5() -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut h = [0u8; 3];
+                    if s.read_exact(&mut h).is_err() {
+                        return;
+                    }
+                    let _ = s.write_all(&[0x05, 0x00]);
+                    let mut req = [0u8; 4];
+                    if s.read_exact(&mut req).is_err() {
+                        return;
+                    }
+                    if req[3] == 0x01 {
+                        let mut rest = [0u8; 6];
+                        if s.read_exact(&mut rest).is_err() {
+                            return;
+                        }
+                        let ip = std::net::Ipv4Addr::new(rest[0], rest[1], rest[2], rest[3]);
+                        let port = u16::from_be_bytes([rest[4], rest[5]]);
+                        if let Ok(mut upstream) = std::net::TcpStream::connect((ip, port)) {
+                            let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+                            let mut buf = [0u8; 1024];
+                            let _ = s.set_nonblocking(false);
+                            let _ = upstream.set_nonblocking(false);
+                            loop {
+                                let mut b = [0u8; 1024];
+                                match s.read(&mut b) {
+                                    Ok(0) | Err(_) => break,
+                                    Ok(n) => {
+                                        if upstream.write_all(&b[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                                match upstream.read(&mut buf) {
+                                    Ok(0) => {}
+                                    Ok(n) => {
+                                        let _ = s.write_all(&buf[..n]);
+                                    }
+                                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                                    Err(_) => break,
+                                }
+                            }
+                        } else {
+                            let _ = s.write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                        }
+                    } else {
+                        let _ = s.write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn allowlisted_flow_connects_upstream() {
+        let target_l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in target_l.incoming().flatten() {
+                drop(s);
+            }
+        });
+        let socks = start_fake_socks5();
+        let cfg = crate::config::Config::parse(&format!(
+            r#"
+[listen]
+addr = "127.0.0.1:1080"
+[auth]
+[[auth.users]]
+username = "u"
+password = "p"
+[upstream]
+socks5_addr = "{socks}"
+[policy]
+allow_targets = ["127.0.0.1:{port}"]
+[dns]
+listen_addr = "127.0.0.1:1053"
+upstream = "1.1.1.1:53"
+"#,
+            socks = socks,
+            port = target_addr.port()
+        ))
+        .expect("cfg");
+        let policy =
+            std::sync::Arc::new(crate::policy::PolicyEngine::from_config(&cfg.policy).expect("p"));
+        let upstream = std::sync::Arc::new(crate::transport::Socks5Upstream::new(
+            &cfg.upstream,
+            std::time::Duration::from_millis(1000),
+        ));
+        let dns_forwarder = std::sync::Arc::new(crate::dns::DnsForwarder::new(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 53)),
+            std::time::Duration::from_secs(1),
+        ));
+        let dns_cache = std::sync::Arc::new(crate::dns::DnsCache::new(
+            std::time::Duration::from_secs(60),
+            10,
+        ));
+        let ctx = DataplaneContext {
+            policy,
+            upstream,
+            dns_forwarder,
+            dns_cache,
+            metrics: crate::observability::Metrics::new(),
+            subject: crate::core::SubjectId::new("takeover".to_string()).expect("s"),
+            state: std::sync::Arc::new(std::sync::RwLock::new(crate::core::ProtectionState::Up)),
+        };
+        let dst = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), target_addr.port());
+        let s = connect_upstream_blocking(&ctx, dst).expect("allowed connect");
+        drop(s);
     }
 
     #[test]

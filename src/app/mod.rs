@@ -85,8 +85,9 @@ pub async fn serve(config: Config) -> Result<(), ServeError> {
         let obs_addr = config.observability.listen_addr;
         let st = state_shared.clone();
         let m = metrics.clone();
+        let dp = dataplane.counters.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::observability::serve_status(obs_addr, st, m).await {
+            if let Err(e) = crate::observability::serve_status(obs_addr, st, m, dp).await {
                 tracing::error!(error = %e, "observability 服务异常退出");
             }
         });
