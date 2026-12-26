@@ -10,6 +10,7 @@ pub struct PolicyEngine {
 enum AllowRule {
     ExactHost { host: String, port: u16 },
     Suffix { suffix: String, port: u16 },
+    ExactIp { ip: std::net::IpAddr, port: u16 },
 }
 
 impl PolicyEngine {
@@ -57,7 +58,9 @@ impl AllowRule {
             (Self::Suffix { suffix, port }, TargetAddr::Domain { host: th, port: tp }) => {
                 port == tp && (th == suffix || th.ends_with(&format!(".{suffix}")))
             }
-            // M1：规则按域名配置；IP 目标默认不匹配（保守拒绝）
+            (Self::ExactIp { ip, port }, TargetAddr::Ip(addr)) => {
+                ip == &addr.ip() && *port == addr.port()
+            }
             _ => false,
         }
     }
@@ -79,6 +82,9 @@ impl PartialEq for AllowRule {
                     port: pb,
                 },
             ) => a == b && pa == pb,
+            (Self::ExactIp { ip: a, port: pa }, Self::ExactIp { ip: b, port: pb }) => {
+                a == b && pa == pb
+            }
             _ => false,
         }
     }
@@ -113,6 +119,9 @@ fn parse_rule(raw: &str) -> Result<AllowRule, PolicyError> {
     }
     if host_part.contains('*') {
         return Err(PolicyError::InvalidRule(raw.to_string()));
+    }
+    if let Ok(ip) = host_part.parse::<std::net::IpAddr>() {
+        return Ok(AllowRule::ExactIp { ip, port });
     }
     Ok(AllowRule::ExactHost {
         host: host_part,
