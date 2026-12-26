@@ -92,6 +92,27 @@ pub async fn serve(config: Config) -> Result<(), ServeError> {
         });
     }
 
+    if let Err(reason) = crate::takeover::takeover_ready(&config.takeover) {
+        tracing::error!(reason = %reason, "takeover 未就绪，Fail Closed");
+        return Err(ServeError::BindProxy(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            reason,
+        )));
+    }
+
+    let metrics = crate::observability::Metrics::new();
+    let state_shared = std::sync::Arc::new(std::sync::RwLock::new(state));
+    if config.observability.enabled {
+        let obs_addr = config.observability.listen_addr;
+        let st = state_shared.clone();
+        let m = metrics.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::observability::serve_status(obs_addr, st, m).await {
+                tracing::error!(error = %e, "observability 服务异常退出");
+            }
+        });
+    }
+
     let proxy_listener = TcpListener::bind(config.listen.addr)
         .await
         .map_err(ServeError::BindProxy)?;
