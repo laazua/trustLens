@@ -64,7 +64,33 @@ pub async fn serve(config: Config) -> Result<(), ServeError> {
     ));
     let pool = Arc::new(ConnectionPool::new(false));
     let limits = Arc::new(config.limits.clone());
-    let state = ProtectionState::Up; // M1: 配置已校验且上游已配置
+    let mut state = ProtectionState::Up; // M1: 配置已校验且上游已配置
+
+    if let Err(reason) = crate::takeover::takeover_ready(&config.takeover) {
+        tracing::error!(reason = %reason, "takeover 未就绪，Fail Closed");
+        return Err(ServeError::BindProxy(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            reason,
+        )));
+    }
+    let dataplane = crate::takeover::dataplane::DataplaneHandle::not_ready();
+    if config.takeover.enabled {
+        state = ProtectionState::Blocked; // Fail closed until dataplane ready
+        tracing::warn!("takeover enabled: dataplane 未就绪，进入阻断状态");
+    }
+
+    let metrics = crate::observability::Metrics::new();
+    let state_shared = std::sync::Arc::new(std::sync::RwLock::new(state));
+    if config.observability.enabled {
+        let obs_addr = config.observability.listen_addr;
+        let st = state_shared.clone();
+        let m = metrics.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::observability::serve_status(obs_addr, st, m).await {
+                tracing::error!(error = %e, "observability 服务异常退出");
+            }
+        });
+    }
 
     if let Err(reason) = crate::takeover::takeover_ready(&config.takeover) {
         tracing::error!(reason = %reason, "takeover 未就绪，Fail Closed");
@@ -100,6 +126,48 @@ pub async fn serve(config: Config) -> Result<(), ServeError> {
         Duration::from_secs(config.limits.dns_cache_ttl_secs),
         config.limits.dns_cache_max_entries,
     ));
+    if config.takeover.enabled {
+        let subject =
+            crate::core::SubjectId::new(config.takeover.subject.clone()).map_err(|e| {
+                ServeError::BindProxy(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    e.to_string(),
+                ))
+            })?;
+        let dp_ctx = crate::takeover::dataplane::DataplaneContext {
+            policy: Arc::clone(&policy),
+            upstream: Arc::clone(&upstream),
+            dns_forwarder: Arc::clone(&dns_forwarder),
+            dns_cache: Arc::clone(&dns_cache),
+            metrics: Arc::clone(&metrics),
+            subject,
+            state: Arc::clone(&state_shared),
+        };
+        let dp_ready = dataplane.ready.clone();
+        let dp_counters = dataplane.counters.clone();
+        let tun_name = config.takeover.tun_name.clone();
+        let st = Arc::clone(&state_shared);
+        tokio::spawn(async move {
+            match crate::takeover::dataplane::run_tun_dataplane(
+                tun_name,
+                dp_ctx,
+                dp_counters,
+                dp_ready.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    tracing::warn!("TUN dataplane 退出");
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "TUN dataplane 启动/运行失败，保持阻断");
+                }
+            }
+            dp_ready.store(false, std::sync::atomic::Ordering::Relaxed);
+            let mut g = st.write().unwrap_or_else(|e| e.into_inner());
+            *g = ProtectionState::Blocked;
+        });
+    }
     let dns_listen = config.dns.listen_addr;
     let dns_fwd = Arc::clone(&dns_forwarder);
     let dns_cache_clone = Arc::clone(&dns_cache);

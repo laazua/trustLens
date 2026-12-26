@@ -36,10 +36,11 @@ cargo run -- config.example.toml
 - 状态/原因码计数白名单输出；不暴露凭据/完整 URL/请求体/DNS 明细。
 - 非回环监听需显式 `allow_non_loopback=true`。
 
-## M2 系统接管（规划/骨架）
+## M2 系统接管（2A MVP 骨架+数据面）
 
-- 代码含 `[takeover]` 配置校验与 helper 白名单契约（默认关闭）；实际宿主机 apply/rollback 需在隔离环境显式执行，不自动修改宿主机网络。
-- 目标：A2(uid/cgroup/fwmark)+P1(最小特权助手)+D1(53 重定向，不改 resolv.conf)。
+- 代码含 `[takeover]` 配置校验与 helper 白名单契约（默认关闭）；实际宿主机 apply/rollback 需显式授权（`TRUSTLENS_TAKEOVER_EXEC=authorized`）且建议仅在隔离 netns/VM 执行，不自动修改宿主机网络。
+- 2A 数据面：TUN 捕获选中范围 TCP，按策略/受控 DNS/单一 SOCKS5 上游链路转发；DNS(53) 走 D1 重定向。
+- 不支持流量 Fail Closed：UDP(非53)/其他 L4 默认阻断并记录原因码；不承诺 UDP/QUIC 全量支持，不承诺匿名。
 
 ## 关键边界
 
